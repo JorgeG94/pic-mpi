@@ -20,6 +20,8 @@
 !!   * `iprobe` reports nothing pending, because no peer exists to have sent
 !!     anything. That keeps polling loops terminating rather than spinning.
 !!   * Waiting completes immediately: nothing was ever started.
+!!   * `win_allocate_shared` is a plain `allocate`, owned by the window and
+!!     released by `finalize`: one rank shares memory with itself.
 !!   * POINT-TO-POINT AND ONE-SIDED CALLS STOP THE PROGRAM. A single rank has
 !!     no peer, so reaching a send or a get means the caller failed to take
 !!     its `size() == 1` path. Returning quietly would turn that into wrong
@@ -48,7 +50,7 @@ module pic_mpi_serial
    public :: request_t, wait, waitall, test
    public :: iprobe, probe, abort_comm, allgather, get_processor_name, bcast
    public :: pic_mpi_init, pic_mpi_finalize, pic_mpi_query_thread_level
-   public :: win_t, win_create, win_create_dynamic, win_allocate
+   public :: win_t, win_create, win_create_dynamic, win_allocate, win_allocate_shared
    public :: allreduce
    public :: MPI_Status, MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_MAX_PROCESSOR_NAME, MPI_Request
    public :: MPI_THREAD_SINGLE, MPI_THREAD_FUNNELED, MPI_THREAD_SERIALIZED, MPI_THREAD_MULTIPLE
@@ -128,6 +130,8 @@ module pic_mpi_serial
       ! No initializer -- see request_t%m_request above.
       type(MPI_Win) :: m_win
       logical :: is_valid = .false.
+      ! Memory behind a win_allocate_shared window; freed by finalize.
+      class(*), pointer :: m_owned(:) => null()
    contains
       procedure :: is_null => win_is_null
       procedure :: get_handle => win_get_handle
@@ -324,6 +328,14 @@ module pic_mpi_serial
       module procedure create_win_allocate_i32_1d
       module procedure create_win_allocate_i64_1d
    end interface win_allocate
+
+   interface win_allocate_shared
+      module procedure create_win_allocate_shared_dp_1d
+      module procedure create_win_allocate_shared_dp_2d
+      module procedure create_win_allocate_shared_sp_1d
+      module procedure create_win_allocate_shared_i32_1d
+      module procedure create_win_allocate_shared_i64_1d
+   end interface win_allocate_shared
 
    interface allreduce
       module procedure :: allreduce_dp
@@ -1754,10 +1766,198 @@ contains
       error stop "pic_mpi_serial: create_win_allocate_i32_1d needs a peer rank"
    end subroutine create_win_allocate_i32_1d
 
+   subroutine shared_window_alloc(comm, full_bytes, disp_unit, cptr, win)
+      !! Shared-window allocation common to every `win_allocate_shared` type
+      !!
+      !! Rank 0 of `comm` asks MPI for `full_bytes`, all others for nothing, and
+      !! then every rank asks where rank 0's segment starts. `cptr` comes back
+      !! as that address, valid on the calling rank. With nothing allocated the
+      !! address is meaningless; the callers do not use it then.
+      use iso_c_binding, only: c_ptr
+      type(comm_t), intent(in) :: comm
+      integer(MPI_ADDRESS_KIND), intent(in) :: full_bytes
+      integer(int32), intent(in) :: disp_unit
+      type(c_ptr), intent(out) :: cptr
+      type(win_t), intent(inout) :: win
+      integer(MPI_ADDRESS_KIND) :: my_bytes, query_bytes
+      integer(int32) :: ierr
+      integer :: query_unit
+
+      ! A single rank has no peer. Reaching this means the caller
+      ! did not take its `size() == 1` path -- which is a bug worth
+      ! stopping for, not one to hide by returning quietly.
+      error stop "pic_mpi_serial: shared_window_alloc needs a peer rank"
+   end subroutine shared_window_alloc
+
+   subroutine create_win_allocate_shared_dp_1d(comm, length, baseptr, win)
+      !! Allocate a node-shared window holding a real(dp) 1D array of `length` elements
+      !!
+      !! Collective over `comm`, which must be a node communicator (see
+      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
+      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
+      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
+      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !!
+      !! A zero element count is legal. `baseptr` is then associated with a
+      !! zero-size array and the window is still created, so the collective
+      !! calls match on every rank. A negative extent is an error stop.
+      !!
+      !! Free with `win%finalize()`, which is collective and releases the
+      !! memory. `baseptr` is not touched by it: nullify it afterwards.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      real(dp), pointer, contiguous, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+
+      real(dp), pointer, contiguous :: p(:)
+      integer(int64) :: n
+
+      if (length < 0) error stop "pic_mpi: win_allocate_shared: negative extent"
+      n = length
+
+      ! A zero count allocates a zero-size array: associated, nothing to touch.
+      allocate (p(n))
+      win%m_owned => p
+      win%is_valid = .true.
+      baseptr => p
+   end subroutine create_win_allocate_shared_dp_1d
+
+   subroutine create_win_allocate_shared_dp_2d(comm, dim1, dim2, baseptr, win)
+      !! Allocate a node-shared window holding a real(dp) 2D array of `dim1` x `dim2` elements
+      !!
+      !! Collective over `comm`, which must be a node communicator (see
+      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
+      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
+      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
+      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !!
+      !! A zero element count is legal. `baseptr` is then associated with a
+      !! zero-size array and the window is still created, so the collective
+      !! calls match on every rank. A negative extent is an error stop.
+      !!
+      !! Free with `win%finalize()`, which is collective and releases the
+      !! memory. `baseptr` is not touched by it: nullify it afterwards.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: dim1, dim2
+      real(dp), pointer, contiguous, intent(out) :: baseptr(:, :)
+      type(win_t), intent(out) :: win
+
+      real(dp), pointer, contiguous :: p(:)
+      integer(int64) :: n
+
+      if (dim1 < 0 .or. dim2 < 0) error stop "pic_mpi: win_allocate_shared: negative extent"
+      n = dim1*dim2
+
+      ! A zero count allocates a zero-size array: associated, nothing to touch.
+      allocate (p(n))
+      win%m_owned => p
+      win%is_valid = .true.
+      baseptr(1:dim1, 1:dim2) => p
+   end subroutine create_win_allocate_shared_dp_2d
+
+   subroutine create_win_allocate_shared_sp_1d(comm, length, baseptr, win)
+      !! Allocate a node-shared window holding a real(sp) 1D array of `length` elements
+      !!
+      !! Collective over `comm`, which must be a node communicator (see
+      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
+      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
+      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
+      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !!
+      !! A zero element count is legal. `baseptr` is then associated with a
+      !! zero-size array and the window is still created, so the collective
+      !! calls match on every rank. A negative extent is an error stop.
+      !!
+      !! Free with `win%finalize()`, which is collective and releases the
+      !! memory. `baseptr` is not touched by it: nullify it afterwards.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      real(sp), pointer, contiguous, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+
+      real(sp), pointer, contiguous :: p(:)
+      integer(int64) :: n
+
+      if (length < 0) error stop "pic_mpi: win_allocate_shared: negative extent"
+      n = length
+
+      ! A zero count allocates a zero-size array: associated, nothing to touch.
+      allocate (p(n))
+      win%m_owned => p
+      win%is_valid = .true.
+      baseptr => p
+   end subroutine create_win_allocate_shared_sp_1d
+
+   subroutine create_win_allocate_shared_i32_1d(comm, length, baseptr, win)
+      !! Allocate a node-shared window holding a integer(int32) 1D array of `length` elements
+      !!
+      !! Collective over `comm`, which must be a node communicator (see
+      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
+      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
+      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
+      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !!
+      !! A zero element count is legal. `baseptr` is then associated with a
+      !! zero-size array and the window is still created, so the collective
+      !! calls match on every rank. A negative extent is an error stop.
+      !!
+      !! Free with `win%finalize()`, which is collective and releases the
+      !! memory. `baseptr` is not touched by it: nullify it afterwards.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      integer(int32), pointer, contiguous, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+
+      integer(int32), pointer, contiguous :: p(:)
+      integer(int64) :: n
+
+      if (length < 0) error stop "pic_mpi: win_allocate_shared: negative extent"
+      n = length
+
+      ! A zero count allocates a zero-size array: associated, nothing to touch.
+      allocate (p(n))
+      win%m_owned => p
+      win%is_valid = .true.
+      baseptr => p
+   end subroutine create_win_allocate_shared_i32_1d
+
+   subroutine create_win_allocate_shared_i64_1d(comm, length, baseptr, win)
+      !! Allocate a node-shared window holding a integer(int64) 1D array of `length` elements
+      !!
+      !! Collective over `comm`, which must be a node communicator (see
+      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
+      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
+      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
+      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !!
+      !! A zero element count is legal. `baseptr` is then associated with a
+      !! zero-size array and the window is still created, so the collective
+      !! calls match on every rank. A negative extent is an error stop.
+      !!
+      !! Free with `win%finalize()`, which is collective and releases the
+      !! memory. `baseptr` is not touched by it: nullify it afterwards.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      integer(int64), pointer, contiguous, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+
+      integer(int64), pointer, contiguous :: p(:)
+      integer(int64) :: n
+
+      if (length < 0) error stop "pic_mpi: win_allocate_shared: negative extent"
+      n = length
+
+      ! A zero count allocates a zero-size array: associated, nothing to touch.
+      allocate (p(n))
+      win%m_owned => p
+      win%is_valid = .true.
+      baseptr => p
+   end subroutine create_win_allocate_shared_i64_1d
+
    pure function win_is_null(this) result(is_null)
       class(win_t), intent(in) :: this
       logical :: is_null
-      is_null = .true.
+      is_null = .not. this%is_valid
    end function win_is_null
 
    function win_get_handle(this) result(mpi_win_out)
@@ -2157,10 +2357,9 @@ contains
       class(win_t), intent(inout) :: this
       integer(int32) :: ierr
 
-      ! A single rank has no peer. Reaching this means the caller
-      ! did not take its `size() == 1` path -- which is a bug worth
-      ! stopping for, not one to hide by returning quietly.
-      error stop "pic_mpi_serial: win_finalize needs a peer rank"
+      ! Only a shared window can exist here, and it owns its memory.
+      if (associated(this%m_owned)) deallocate (this%m_owned)
+      this%is_valid = .false.
    end subroutine win_finalize
 
    subroutine allreduce_dp(comm, buffer, op)

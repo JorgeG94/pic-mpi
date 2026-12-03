@@ -20,7 +20,7 @@ module pic_mpi
                   MPI_WIN_NULL, MPI_Win_create, MPI_Win_create_dynamic, MPI_Win_free, &
                   MPI_Win_fence, MPI_Win_lock, MPI_Win_unlock, MPI_Get, MPI_Put, &
                   MPI_Win_lock_all, MPI_Win_unlock_all, MPI_Win_flush, MPI_Win_flush_all, &
-                  MPI_Rget, MPI_Rput, MPI_Win_allocate, &
+                  MPI_Rget, MPI_Rput, MPI_Win_allocate, MPI_Win_allocate_shared, MPI_Win_shared_query, &
                   MPI_Accumulate, MPI_Fetch_and_op, MPI_Allreduce, MPI_ADDRESS_KIND, &
                   MPI_LOCK_SHARED, MPI_SUM, MPI_MIN, MPI_MAX, MPI_IN_PLACE, MPI_REAL
    implicit none
@@ -40,7 +40,7 @@ module pic_mpi
    public :: pic_mpi_init, pic_mpi_finalize, pic_mpi_query_thread_level
    public :: win_t, win_create, win_create_dynamic
 #ifndef MPICH_PERLMUTTER
-   public :: win_allocate
+   public :: win_allocate, win_allocate_shared
 #endif
    public :: allreduce
 
@@ -115,6 +115,14 @@ module pic_mpi
       procedure :: fetch_and_add_i64 => win_fetch_and_add_i64
       procedure :: finalize => win_finalize
    end type win_t
+
+   ! Targets for the zero-size case of win_allocate_shared: a pointer cannot be
+   ! associated with nothing, and the address MPI hands back for 0 bytes is not
+   ! one to build an array on.
+   real(dp), target, save :: empty_dp(0)
+   real(sp), target, save :: empty_sp(0)
+   integer(int32), target, save :: empty_i32(0)
+   integer(int64), target, save :: empty_i64(0)
 
    !! MPI communicator wrapper type for legacy MPI
    type :: comm_t
@@ -274,6 +282,14 @@ module pic_mpi
       module procedure create_win_allocate_i32_1d
       module procedure create_win_allocate_i64_1d
    end interface win_allocate
+
+   interface win_allocate_shared
+      module procedure create_win_allocate_shared_dp_1d
+      module procedure create_win_allocate_shared_dp_2d
+      module procedure create_win_allocate_shared_sp_1d
+      module procedure create_win_allocate_shared_i32_1d
+      module procedure create_win_allocate_shared_i64_1d
+   end interface win_allocate_shared
 #endif
 
    interface allreduce
@@ -1926,6 +1942,217 @@ contains
       call c_f_pointer(cptr, baseptr, [length])
       win%is_valid = .true.
    end subroutine create_win_allocate_i64_1d
+
+   subroutine shared_window_alloc(comm, full_bytes, disp_unit, cptr, win)
+      !! Shared-window allocation common to every `win_allocate_shared` type
+      !!
+      !! Rank 0 of `comm` asks MPI for `full_bytes`, all others for nothing, and
+      !! then every rank asks where rank 0's segment starts. `cptr` comes back
+      !! as that address, valid on the calling rank. With nothing allocated the
+      !! address is meaningless; the callers do not use it then.
+      use iso_c_binding, only: c_ptr
+      type(comm_t), intent(in) :: comm
+      integer(MPI_ADDRESS_KIND), intent(in) :: full_bytes
+      integer(int32), intent(in) :: disp_unit
+      type(c_ptr), intent(out) :: cptr
+      type(win_t), intent(inout) :: win
+      integer(MPI_ADDRESS_KIND) :: my_bytes, query_bytes
+      integer :: ierr
+      integer :: query_unit
+
+      my_bytes = 0_MPI_ADDRESS_KIND
+      if (comm%rank() == 0) my_bytes = full_bytes
+
+      call MPI_Win_allocate_shared(my_bytes, int(disp_unit), MPI_INFO_NULL, &
+                                   comm%get(), cptr, win%m_win, ierr)
+      win%is_valid = .true.
+      call MPI_Win_shared_query(win%m_win, 0, query_bytes, query_unit, cptr, ierr)
+   end subroutine shared_window_alloc
+
+   subroutine create_win_allocate_shared_dp_1d(comm, length, baseptr, win)
+      !! Allocate a node-shared window holding a real(dp) 1D array of `length` elements
+      !!
+      !! Collective over `comm`, which must be a node communicator (see
+      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
+      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
+      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
+      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !!
+      !! A zero element count is legal. `baseptr` is then associated with a
+      !! zero-size array and the window is still created, so the collective
+      !! calls match on every rank. A negative extent is an error stop.
+      !!
+      !! Free with `win%finalize()`, which is collective and releases the
+      !! memory. `baseptr` is not touched by it: nullify it afterwards.
+      use iso_c_binding, only: c_ptr, c_f_pointer
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      real(dp), pointer, contiguous, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+      type(c_ptr) :: cptr
+      integer(MPI_ADDRESS_KIND) :: full_bytes
+      integer(int32) :: disp_unit
+
+      if (length < 0) error stop "pic_mpi: win_allocate_shared: negative extent"
+
+      disp_unit = int(storage_size(1.0_dp)/8_int32, int32)
+      full_bytes = int(length, MPI_ADDRESS_KIND)*int(disp_unit, MPI_ADDRESS_KIND)
+
+      call shared_window_alloc(comm, full_bytes, disp_unit, cptr, win)
+      if (full_bytes == 0_MPI_ADDRESS_KIND) then
+         baseptr => empty_dp
+      else
+         call c_f_pointer(cptr, baseptr, [length])
+      end if
+   end subroutine create_win_allocate_shared_dp_1d
+
+   subroutine create_win_allocate_shared_dp_2d(comm, dim1, dim2, baseptr, win)
+      !! Allocate a node-shared window holding a real(dp) 2D array of `dim1` x `dim2` elements
+      !!
+      !! Collective over `comm`, which must be a node communicator (see
+      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
+      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
+      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
+      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !!
+      !! A zero element count is legal. `baseptr` is then associated with a
+      !! zero-size array and the window is still created, so the collective
+      !! calls match on every rank. A negative extent is an error stop.
+      !!
+      !! Free with `win%finalize()`, which is collective and releases the
+      !! memory. `baseptr` is not touched by it: nullify it afterwards.
+      use iso_c_binding, only: c_ptr, c_f_pointer
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: dim1, dim2
+      real(dp), pointer, contiguous, intent(out) :: baseptr(:, :)
+      type(win_t), intent(out) :: win
+      type(c_ptr) :: cptr
+      integer(MPI_ADDRESS_KIND) :: full_bytes
+      integer(int32) :: disp_unit
+
+      if (dim1 < 0 .or. dim2 < 0) error stop "pic_mpi: win_allocate_shared: negative extent"
+
+      disp_unit = int(storage_size(1.0_dp)/8_int32, int32)
+      full_bytes = int(dim1*dim2, MPI_ADDRESS_KIND)*int(disp_unit, MPI_ADDRESS_KIND)
+
+      call shared_window_alloc(comm, full_bytes, disp_unit, cptr, win)
+      if (full_bytes == 0_MPI_ADDRESS_KIND) then
+         baseptr(1:dim1, 1:dim2) => empty_dp
+      else
+         call c_f_pointer(cptr, baseptr, [dim1, dim2])
+      end if
+   end subroutine create_win_allocate_shared_dp_2d
+
+   subroutine create_win_allocate_shared_sp_1d(comm, length, baseptr, win)
+      !! Allocate a node-shared window holding a real(sp) 1D array of `length` elements
+      !!
+      !! Collective over `comm`, which must be a node communicator (see
+      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
+      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
+      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
+      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !!
+      !! A zero element count is legal. `baseptr` is then associated with a
+      !! zero-size array and the window is still created, so the collective
+      !! calls match on every rank. A negative extent is an error stop.
+      !!
+      !! Free with `win%finalize()`, which is collective and releases the
+      !! memory. `baseptr` is not touched by it: nullify it afterwards.
+      use iso_c_binding, only: c_ptr, c_f_pointer
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      real(sp), pointer, contiguous, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+      type(c_ptr) :: cptr
+      integer(MPI_ADDRESS_KIND) :: full_bytes
+      integer(int32) :: disp_unit
+
+      if (length < 0) error stop "pic_mpi: win_allocate_shared: negative extent"
+
+      disp_unit = int(storage_size(1.0_sp)/8_int32, int32)
+      full_bytes = int(length, MPI_ADDRESS_KIND)*int(disp_unit, MPI_ADDRESS_KIND)
+
+      call shared_window_alloc(comm, full_bytes, disp_unit, cptr, win)
+      if (full_bytes == 0_MPI_ADDRESS_KIND) then
+         baseptr => empty_sp
+      else
+         call c_f_pointer(cptr, baseptr, [length])
+      end if
+   end subroutine create_win_allocate_shared_sp_1d
+
+   subroutine create_win_allocate_shared_i32_1d(comm, length, baseptr, win)
+      !! Allocate a node-shared window holding a integer(int32) 1D array of `length` elements
+      !!
+      !! Collective over `comm`, which must be a node communicator (see
+      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
+      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
+      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
+      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !!
+      !! A zero element count is legal. `baseptr` is then associated with a
+      !! zero-size array and the window is still created, so the collective
+      !! calls match on every rank. A negative extent is an error stop.
+      !!
+      !! Free with `win%finalize()`, which is collective and releases the
+      !! memory. `baseptr` is not touched by it: nullify it afterwards.
+      use iso_c_binding, only: c_ptr, c_f_pointer
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      integer(int32), pointer, contiguous, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+      type(c_ptr) :: cptr
+      integer(MPI_ADDRESS_KIND) :: full_bytes
+      integer(int32) :: disp_unit
+
+      if (length < 0) error stop "pic_mpi: win_allocate_shared: negative extent"
+
+      disp_unit = int(storage_size(1_int32)/8_int32, int32)
+      full_bytes = int(length, MPI_ADDRESS_KIND)*int(disp_unit, MPI_ADDRESS_KIND)
+
+      call shared_window_alloc(comm, full_bytes, disp_unit, cptr, win)
+      if (full_bytes == 0_MPI_ADDRESS_KIND) then
+         baseptr => empty_i32
+      else
+         call c_f_pointer(cptr, baseptr, [length])
+      end if
+   end subroutine create_win_allocate_shared_i32_1d
+
+   subroutine create_win_allocate_shared_i64_1d(comm, length, baseptr, win)
+      !! Allocate a node-shared window holding a integer(int64) 1D array of `length` elements
+      !!
+      !! Collective over `comm`, which must be a node communicator (see
+      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
+      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
+      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
+      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !!
+      !! A zero element count is legal. `baseptr` is then associated with a
+      !! zero-size array and the window is still created, so the collective
+      !! calls match on every rank. A negative extent is an error stop.
+      !!
+      !! Free with `win%finalize()`, which is collective and releases the
+      !! memory. `baseptr` is not touched by it: nullify it afterwards.
+      use iso_c_binding, only: c_ptr, c_f_pointer
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      integer(int64), pointer, contiguous, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+      type(c_ptr) :: cptr
+      integer(MPI_ADDRESS_KIND) :: full_bytes
+      integer(int32) :: disp_unit
+
+      if (length < 0) error stop "pic_mpi: win_allocate_shared: negative extent"
+
+      disp_unit = int(storage_size(1_int64)/8_int32, int32)
+      full_bytes = int(length, MPI_ADDRESS_KIND)*int(disp_unit, MPI_ADDRESS_KIND)
+
+      call shared_window_alloc(comm, full_bytes, disp_unit, cptr, win)
+      if (full_bytes == 0_MPI_ADDRESS_KIND) then
+         baseptr => empty_i64
+      else
+         call c_f_pointer(cptr, baseptr, [length])
+      end if
+   end subroutine create_win_allocate_shared_i64_1d
 #endif
 
    ! ========================================================================

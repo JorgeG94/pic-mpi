@@ -113,11 +113,47 @@ def body(p):
     def setres(v):
         return [f'      {p["result"]} = {v}'] if p['result'] else []
 
+    # --- shared windows: one rank owns the whole thing --------------------
+    #
+    # With one rank the "shared segment" is an ordinary allocation, and the
+    # window object owns it so that `finalize` frees it, exactly as
+    # MPI_Win_free frees the segment of a real shared window. The target is
+    # allocated rank 1 and, for the 2-D forms, remapped: that keeps the
+    # ownership component a single `class(*)` rank-1 pointer for every type.
+    m = re.match(r'create_win_allocate_shared_(\w+?)_(1d|2d)$', n)
+    if m:
+        two_d = m.group(2) == '2d'
+        typ = None
+        for d in p['decls']:
+            dm = re.match(r'\s*(.*?),\s*pointer,\s*contiguous\s*,\s*intent\(out\)', d)
+            if dm:
+                typ = dm.group(1)
+        out = [f'      {typ}, pointer, contiguous :: p(:)',
+               '      integer(int64) :: n',
+               '']
+        if two_d:
+            out += ['      if (dim1 < 0 .or. dim2 < 0) error stop "pic_mpi: win_allocate_shared: negative extent"',
+                    '      n = dim1*dim2']
+        else:
+            out += ['      if (length < 0) error stop "pic_mpi: win_allocate_shared: negative extent"',
+                    '      n = length']
+        out += ['',
+                '      ! A zero count allocates a zero-size array: associated, nothing to touch.',
+                '      allocate (p(n))',
+                '      win%m_owned => p',
+                '      win%is_valid = .true.']
+        out += ['      baseptr(1:dim1, 1:dim2) => p'] if two_d else ['      baseptr => p']
+        return out
+    if n == 'win_finalize':
+        return ['      ! Only a shared window can exist here, and it owns its memory.',
+                '      if (associated(this%m_owned)) deallocate (this%m_owned)',
+                '      this%is_valid = .false.']
+
     # --- point to point and one-sided: unreachable at one rank ------------
     if re.match(r'comm_(send|isend|recv|irecv)_', n) or n.startswith('win_') \
             or n in ('comm_probe',):
         if n in ('win_is_null',):
-            return setres('.true.')
+            return setres('.not. this%is_valid')
         if n == 'win_get_handle':
             return setres('MPI_WIN_NULL')
         return abort(n)
@@ -253,6 +289,8 @@ o.append('''!> Single-rank stand-in for `pic_mpi_f08`, for builds without MPI.
 !!   * `iprobe` reports nothing pending, because no peer exists to have sent
 !!     anything. That keeps polling loops terminating rather than spinning.
 !!   * Waiting completes immediately: nothing was ever started.
+!!   * `win_allocate_shared` is a plain `allocate`, owned by the window and
+!!     released by `finalize`: one rank shares memory with itself.
 !!   * POINT-TO-POINT AND ONE-SIDED CALLS STOP THE PROGRAM. A single rank has
 !!     no peer, so reaching a send or a get means the caller failed to take
 !!     its `size() == 1` path. Returning quietly would turn that into wrong
@@ -320,8 +358,24 @@ o.append('''
 ''')
 # types and interfaces, verbatim from the real module
 tstart = next(i for i, l in enumerate(lines) if re.match(r'\s*type\s*::\s*request_t', l))
-o.extend(l for l in lines[tstart:ci]
-         if not re.match(r'\s*use\s+mpi', l, re.I))
+#
+# The zero-size targets of win_allocate_shared (the comment block and the
+# `empty_*` arrays) are MPI-side only: here the zero-size case is an ordinary
+# `allocate (p(0))`.
+#
+_types = '\n'.join(l for l in lines[tstart:ci]
+                   if not re.match(r'\s*use\s+mpi', l, re.I))
+_types = re.sub(r'   ! Targets for the zero-size case.*?\n\n', '', _types, flags=re.S)
+o.extend(_types.split('\n'))
+# The serial win_t also OWNS the memory of a shared window: there is no MPI
+# to free it, so `finalize` must.
+_t = '\n'.join(o)
+_a = _t.index('type :: win_t')
+_b = _t.index('logical :: is_valid = .false.', _a)
+_b = _t.index('\n', _b)
+_t = (_t[:_b] + '\n      ! Memory behind a win_allocate_shared window; freed by finalize.'
+      '\n      class(*), pointer :: m_owned(:) => null()' + _t[_b:])
+o = _t.split('\n')
 o.append('')
 o.append('contains')
 empty = []
@@ -336,7 +390,13 @@ if empty:
 for p in procs:
     o.append('')
     o.extend(p['header'])
-    o.extend(p['decls'])
+    if p['name'].startswith('create_win_allocate_shared_'):
+        # Keep the dummies and the doc block; the MPI locals (cptr, byte
+        # counts, the iso_c_binding use) have no meaning here.
+        o.extend(d for d in p['decls']
+                 if re.match(r'\s*(!|$)', d) or 'intent(' in d)
+    else:
+        o.extend(p['decls'])
     o.extend(body(p))
     o.append(p['end'])
 o.append('')

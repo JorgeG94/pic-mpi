@@ -8,6 +8,12 @@ if(NOT PIC_ENABLE_MPI)
   add_executable(test_serial test_serial.f90)
   target_link_libraries(test_serial PRIVATE ${main_lib})
   add_test(NAME test_serial COMMAND test_serial)
+
+  # win_allocate_shared with one rank: the "shared" segment is a plain
+  # allocation owned by the window, freed by finalize.
+  add_executable(test_win_allocate_shared test_win_allocate_shared.f90)
+  target_link_libraries(test_win_allocate_shared PRIVATE ${main_lib})
+  add_test(NAME test_win_allocate_shared COMMAND test_win_allocate_shared)
   return()
 endif()
 
@@ -55,3 +61,22 @@ add_mpi_test(test_point_to_point 2)
 # Two ranks, matching every other test here: that is what GitHub's runners can
 # give, and every check in this one is meaningful at that size.
 add_mpi_test(test_comm_from_handle 2)
+
+# Shared-memory windows, at 1, 2 and 4 ranks: rank 0 of the node fills the
+# array and every rank must read it back bit for bit. One rank is the case
+# where the segment is rank 0's own; more ranks are where a copy-per-rank bug
+# shows. The Perlmutter workaround removes win_allocate_shared with the rest of
+# the window-allocation wrappers.
+if(NOT PIC_MPICH_PERLMUTTER)
+  add_mpi_test(test_win_allocate_shared 2)
+  foreach(_np 1 4)
+    add_test(
+      NAME test_win_allocate_shared_np${_np}
+      COMMAND
+        ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${_np} ${MPIEXEC_PREFLAGS}
+        $<TARGET_FILE:test_win_allocate_shared> ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(
+      test_win_allocate_shared_np${_np}
+      PROPERTIES ENVIRONMENT "OMPI_MCA_rmaps_base_oversubscribe=1")
+  endforeach()
+endif()

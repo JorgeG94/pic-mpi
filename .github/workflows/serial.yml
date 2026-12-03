@@ -72,15 +72,15 @@ jobs:
         run: cmake --build build --verbose --parallel 1
 
       #
-      # `-R test_serial`: the rest of the suite is pic's own, pulled in as a
-      # dependency, and is not what this job is about.
+      # `-R`: only the single-rank tests. The rest of the suite is pic's own,
+      # pulled in as a dependency, and is not what this job is about.
       #
       # The test runs directly rather than under `mpirun` -- there is nothing
       # to launch it with, which is the whole configuration.
       #
       - name: Test the single-rank backend
         run: >-
-          ctest --test-dir build -R test_serial
+          ctest --test-dir build -R "^(test_serial|test_win_allocate_shared)$"
           --output-on-failure --no-tests=error
 
   #

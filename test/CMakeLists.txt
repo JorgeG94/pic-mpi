@@ -62,21 +62,31 @@ add_mpi_test(test_point_to_point 2)
 # give, and every check in this one is meaningful at that size.
 add_mpi_test(test_comm_from_handle 2)
 
-# Shared-memory windows, at 1, 2 and 4 ranks: rank 0 of the node fills the
-# array and every rank must read it back bit for bit. One rank is the case
-# where the segment is rank 0's own; more ranks are where a copy-per-rank bug
-# shows. The Perlmutter workaround removes win_allocate_shared with the rest of
-# the window-allocation wrappers.
-if(NOT PIC_MPICH_PERLMUTTER)
+# Shared-memory windows, at 1, 2 and 4 ranks: rank 0 of the node fills the array
+# and every rank must read it back bit for bit. One rank is the case where the
+# segment is rank 0's own; more ranks are where a copy-per-rank bug shows. The
+# Perlmutter workaround removes win_allocate_shared with the rest of the
+# window-allocation wrappers, and vapaa has no MPI_Win_allocate_shared,
+# MPI_Win_shared_query or MPI_Win_sync, so it is compiled out there too.
+#
+# Four ranks oversubscribe a two-core runner. OMPI_MCA_rmaps_base_oversubscribe
+# only reaches Open MPI 4's launcher; Open MPI 5 launches through PRRTE, which
+# reads PRTE_MCA_rmaps_default_mapping_policy instead. MPICH ignores both and
+# oversubscribes by default.
+if(NOT PIC_MPICH_PERLMUTTER AND NOT PIC_USE_VAPAA)
   add_mpi_test(test_win_allocate_shared 2)
   foreach(_np 1 4)
     add_test(
       NAME test_win_allocate_shared_np${_np}
       COMMAND
-        ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${_np} ${MPIEXEC_PREFLAGS}
-        $<TARGET_FILE:test_win_allocate_shared> ${MPIEXEC_POSTFLAGS})
+        ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${_np}
+        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:test_win_allocate_shared>
+        ${MPIEXEC_POSTFLAGS})
     set_tests_properties(
       test_win_allocate_shared_np${_np}
-      PROPERTIES ENVIRONMENT "OMPI_MCA_rmaps_base_oversubscribe=1")
+      PROPERTIES
+        ENVIRONMENT
+        "OMPI_MCA_rmaps_base_oversubscribe=1;PRTE_MCA_rmaps_default_mapping_policy=:oversubscribe"
+    )
   endforeach()
 endif()

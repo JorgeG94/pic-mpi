@@ -85,6 +85,12 @@ if(PIC_MPICH_PERLMUTTER)
   target_compile_definitions(${main_lib} PRIVATE MPICH_PERLMUTTER)
 endif()
 
+# vapaa provides no MPI_Win_allocate_shared, MPI_Win_shared_query or
+# MPI_Win_sync, so the shared-memory windows are compiled out of mpi_f08.
+if(PIC_ENABLE_MPI AND PIC_USE_VAPAA)
+  target_compile_definitions(${main_lib} PRIVATE PIC_VAPAA)
+endif()
+
 set(libraries_to_link)
 
 if(NOT TARGET test-drive::test-drive AND ENABLE_TESTING)

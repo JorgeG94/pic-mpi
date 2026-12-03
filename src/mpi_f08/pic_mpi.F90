@@ -22,9 +22,13 @@ module pic_mpi_f08
                       MPI_Win, MPI_Op, MPI_WIN_NULL, MPI_Win_create, MPI_Win_create_dynamic, &
                       MPI_Win_free, MPI_Win_fence, MPI_Win_lock, MPI_Win_unlock, &
                       MPI_Win_lock_all, MPI_Win_unlock_all, MPI_Win_flush, MPI_Win_flush_all, &
-                      MPI_Rget, MPI_Rput, MPI_Win_allocate, MPI_Win_allocate_shared, MPI_Win_shared_query, MPI_Win_sync, &
+                      MPI_Rget, MPI_Rput, MPI_Win_allocate, &
                       MPI_Get, MPI_Put, MPI_Accumulate, MPI_Fetch_and_op, &
                       MPI_Allreduce, MPI_ADDRESS_KIND, MPI_LOCK_SHARED, MPI_SUM, MPI_MIN, MPI_MAX, MPI_IN_PLACE
+   ! vapaa has no shared-memory windows; see PIC_VAPAA in CMakeLists.txt
+#ifndef PIC_VAPAA
+   use mpi_f08, only: MPI_Win_allocate_shared, MPI_Win_shared_query, MPI_Win_sync
+#endif
    implicit none
    private
 
@@ -42,7 +46,10 @@ module pic_mpi_f08
    public :: request_t, wait, waitall, test
    public :: iprobe, probe, abort_comm, allgather, get_processor_name, bcast
    public :: pic_mpi_init, pic_mpi_finalize, pic_mpi_query_thread_level
-   public :: win_t, win_create, win_create_dynamic, win_allocate, win_allocate_shared
+   public :: win_t, win_create, win_create_dynamic, win_allocate
+#ifndef PIC_VAPAA
+   public :: win_allocate_shared
+#endif
    public :: allreduce
 
    ! Export MPI types and constants needed by applications
@@ -81,7 +88,9 @@ module pic_mpi_f08
       procedure :: unlock_all => win_unlock_all
       procedure :: flush => win_flush
       procedure :: flush_all => win_flush_all
+#ifndef PIC_VAPAA
       procedure :: sync => win_sync
+#endif
       ! Double precision (dp) RMA operations
       procedure :: get_dp => win_get_dp
       procedure :: put_dp => win_put_dp
@@ -110,6 +119,7 @@ module pic_mpi_f08
       procedure :: finalize => win_finalize
    end type win_t
 
+#ifndef PIC_VAPAA
    ! Targets for the zero-size case of win_allocate_shared: a pointer cannot be
    ! associated with nothing, and the address MPI hands back for 0 bytes is not
    ! one to build an array on.
@@ -117,6 +127,7 @@ module pic_mpi_f08
    real(sp), target, save :: empty_sp(0)
    integer(int32), target, save :: empty_i32(0)
    integer(int64), target, save :: empty_i64(0)
+#endif
 
    type :: comm_t
       !! MPI communicator wrapper type
@@ -276,6 +287,7 @@ module pic_mpi_f08
       module procedure create_win_allocate_i64_1d
    end interface win_allocate
 
+#ifndef PIC_VAPAA
    interface win_allocate_shared
       module procedure create_win_allocate_shared_dp_1d
       module procedure create_win_allocate_shared_dp_2d
@@ -283,6 +295,7 @@ module pic_mpi_f08
       module procedure create_win_allocate_shared_i32_1d
       module procedure create_win_allocate_shared_i64_1d
    end interface win_allocate_shared
+#endif
 
    interface allreduce
       module procedure :: allreduce_dp
@@ -1991,6 +2004,7 @@ contains
       win%is_valid = .true.
    end subroutine create_win_allocate_i32_1d
 
+#ifndef PIC_VAPAA
    subroutine shared_window_alloc(comm, full_bytes, disp_unit, cptr, win)
       !! Shared-window allocation common to every `win_allocate_shared` type
       !!
@@ -2260,6 +2274,7 @@ contains
          call c_f_pointer(cptr, baseptr, [length])
       end if
    end subroutine create_win_allocate_shared_i64_1d
+#endif
 
    ! ========================================================================
    ! Window query methods
@@ -2358,6 +2373,7 @@ contains
       call MPI_Win_unlock_all(this%m_win, ierr)
    end subroutine win_unlock_all
 
+#ifndef PIC_VAPAA
    subroutine win_sync(this)
       !! Synchronise the private and public copies of the window (MPI_Win_sync)
       !!
@@ -2373,6 +2389,7 @@ contains
 
       call MPI_Win_sync(this%m_win, ierr)
    end subroutine win_sync
+#endif
 
    !! Flush pending RMA operations to a specific rank
    !!

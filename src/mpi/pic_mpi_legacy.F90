@@ -20,7 +20,7 @@ module pic_mpi
                   MPI_WIN_NULL, MPI_Win_create, MPI_Win_create_dynamic, MPI_Win_free, &
                   MPI_Win_fence, MPI_Win_lock, MPI_Win_unlock, MPI_Get, MPI_Put, &
                   MPI_Win_lock_all, MPI_Win_unlock_all, MPI_Win_flush, MPI_Win_flush_all, &
-                  MPI_Rget, MPI_Rput, MPI_Win_allocate, MPI_Win_allocate_shared, MPI_Win_shared_query, &
+                  MPI_Rget, MPI_Rput, MPI_Win_allocate, MPI_Win_allocate_shared, MPI_Win_shared_query, MPI_Win_sync, &
                   MPI_Accumulate, MPI_Fetch_and_op, MPI_Allreduce, MPI_ADDRESS_KIND, &
                   MPI_LOCK_SHARED, MPI_SUM, MPI_MIN, MPI_MAX, MPI_IN_PLACE, MPI_REAL
    implicit none
@@ -82,6 +82,7 @@ module pic_mpi
       private
       integer :: m_win = MPI_WIN_NULL
       logical :: is_valid = .false.
+      logical :: is_shared = .false. !! Shared window: lock_all held from allocation to finalize
    contains
       procedure :: is_null => win_is_null
       procedure :: get_handle => win_get_handle
@@ -92,6 +93,7 @@ module pic_mpi
       procedure :: unlock_all => win_unlock_all
       procedure :: flush => win_flush
       procedure :: flush_all => win_flush_all
+      procedure :: sync => win_sync
       procedure :: get_dp => win_get_dp
       procedure :: put_dp => win_put_dp
       procedure :: rget_dp => win_rget_dp
@@ -1967,16 +1969,31 @@ contains
                                    comm%get(), cptr, win%m_win, ierr)
       win%is_valid = .true.
       call MPI_Win_shared_query(win%m_win, 0, query_bytes, query_unit, cptr, ierr)
+      ! MPI_Win_sync is only valid inside a passive-target epoch, so open one
+      ! for the life of the window; win_finalize closes it.
+      call MPI_Win_lock_all(0, win%m_win, ierr)
+      win%is_shared = .true.
    end subroutine shared_window_alloc
 
    subroutine create_win_allocate_shared_dp_1d(comm, length, baseptr, win)
       !! Allocate a node-shared window holding a real(dp) 1D array of `length` elements
       !!
-      !! Collective over `comm`, which must be a node communicator (see
-      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
-      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
-      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
-      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !! Collective over `comm`, which must be a SINGLE-NODE communicator, e.g.
+      !! from `comm_t%split`; a communicator spanning nodes aborts inside MPI.
+      !! Rank 0 of `comm` requests the whole array and every other rank requests
+      !! 0 bytes; then every rank queries rank 0's segment, so `baseptr` points
+      !! at the SAME memory on all ranks. Sizes are `integer(int64)`: the
+      !! element count may exceed 2**31-1.
+      !!
+      !! The caller's pointer must itself be declared `contiguous`, otherwise
+      !! this generic does not resolve. Open MPI backs the segment with a file
+      !! in /dev/shm, so the node's tmpfs must be large enough for it.
+      !!
+      !! The window holds a passive-target epoch (`MPI_Win_lock_all`) from here
+      !! to `finalize`, which is what makes `win%sync()` legal. To publish
+      !! stores: the writer calls `win%sync()`, all ranks barrier on `comm`,
+      !! and each reader calls `win%sync()` before reading. A barrier alone is
+      !! not enough on weakly ordered hardware.
       !!
       !! A zero element count is legal. `baseptr` is then associated with a
       !! zero-size array and the window is still created, so the collective
@@ -2009,11 +2026,22 @@ contains
    subroutine create_win_allocate_shared_dp_2d(comm, dim1, dim2, baseptr, win)
       !! Allocate a node-shared window holding a real(dp) 2D array of `dim1` x `dim2` elements
       !!
-      !! Collective over `comm`, which must be a node communicator (see
-      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
-      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
-      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
-      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !! Collective over `comm`, which must be a SINGLE-NODE communicator, e.g.
+      !! from `comm_t%split`; a communicator spanning nodes aborts inside MPI.
+      !! Rank 0 of `comm` requests the whole array and every other rank requests
+      !! 0 bytes; then every rank queries rank 0's segment, so `baseptr` points
+      !! at the SAME memory on all ranks. Sizes are `integer(int64)`: the
+      !! element count may exceed 2**31-1.
+      !!
+      !! The caller's pointer must itself be declared `contiguous`, otherwise
+      !! this generic does not resolve. Open MPI backs the segment with a file
+      !! in /dev/shm, so the node's tmpfs must be large enough for it.
+      !!
+      !! The window holds a passive-target epoch (`MPI_Win_lock_all`) from here
+      !! to `finalize`, which is what makes `win%sync()` legal. To publish
+      !! stores: the writer calls `win%sync()`, all ranks barrier on `comm`,
+      !! and each reader calls `win%sync()` before reading. A barrier alone is
+      !! not enough on weakly ordered hardware.
       !!
       !! A zero element count is legal. `baseptr` is then associated with a
       !! zero-size array and the window is still created, so the collective
@@ -2046,11 +2074,22 @@ contains
    subroutine create_win_allocate_shared_sp_1d(comm, length, baseptr, win)
       !! Allocate a node-shared window holding a real(sp) 1D array of `length` elements
       !!
-      !! Collective over `comm`, which must be a node communicator (see
-      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
-      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
-      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
-      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !! Collective over `comm`, which must be a SINGLE-NODE communicator, e.g.
+      !! from `comm_t%split`; a communicator spanning nodes aborts inside MPI.
+      !! Rank 0 of `comm` requests the whole array and every other rank requests
+      !! 0 bytes; then every rank queries rank 0's segment, so `baseptr` points
+      !! at the SAME memory on all ranks. Sizes are `integer(int64)`: the
+      !! element count may exceed 2**31-1.
+      !!
+      !! The caller's pointer must itself be declared `contiguous`, otherwise
+      !! this generic does not resolve. Open MPI backs the segment with a file
+      !! in /dev/shm, so the node's tmpfs must be large enough for it.
+      !!
+      !! The window holds a passive-target epoch (`MPI_Win_lock_all`) from here
+      !! to `finalize`, which is what makes `win%sync()` legal. To publish
+      !! stores: the writer calls `win%sync()`, all ranks barrier on `comm`,
+      !! and each reader calls `win%sync()` before reading. A barrier alone is
+      !! not enough on weakly ordered hardware.
       !!
       !! A zero element count is legal. `baseptr` is then associated with a
       !! zero-size array and the window is still created, so the collective
@@ -2083,11 +2122,22 @@ contains
    subroutine create_win_allocate_shared_i32_1d(comm, length, baseptr, win)
       !! Allocate a node-shared window holding a integer(int32) 1D array of `length` elements
       !!
-      !! Collective over `comm`, which must be a node communicator (see
-      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
-      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
-      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
-      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !! Collective over `comm`, which must be a SINGLE-NODE communicator, e.g.
+      !! from `comm_t%split`; a communicator spanning nodes aborts inside MPI.
+      !! Rank 0 of `comm` requests the whole array and every other rank requests
+      !! 0 bytes; then every rank queries rank 0's segment, so `baseptr` points
+      !! at the SAME memory on all ranks. Sizes are `integer(int64)`: the
+      !! element count may exceed 2**31-1.
+      !!
+      !! The caller's pointer must itself be declared `contiguous`, otherwise
+      !! this generic does not resolve. Open MPI backs the segment with a file
+      !! in /dev/shm, so the node's tmpfs must be large enough for it.
+      !!
+      !! The window holds a passive-target epoch (`MPI_Win_lock_all`) from here
+      !! to `finalize`, which is what makes `win%sync()` legal. To publish
+      !! stores: the writer calls `win%sync()`, all ranks barrier on `comm`,
+      !! and each reader calls `win%sync()` before reading. A barrier alone is
+      !! not enough on weakly ordered hardware.
       !!
       !! A zero element count is legal. `baseptr` is then associated with a
       !! zero-size array and the window is still created, so the collective
@@ -2120,11 +2170,22 @@ contains
    subroutine create_win_allocate_shared_i64_1d(comm, length, baseptr, win)
       !! Allocate a node-shared window holding a integer(int64) 1D array of `length` elements
       !!
-      !! Collective over `comm`, which must be a node communicator (see
-      !! `comm_t%split`). Rank 0 of `comm` requests the whole array and every
-      !! other rank requests 0 bytes; then every rank queries rank 0's segment,
-      !! so `baseptr` points at the SAME memory on all ranks. Sizes are
-      !! `integer(int64)`: the element count may exceed 2**31-1.
+      !! Collective over `comm`, which must be a SINGLE-NODE communicator, e.g.
+      !! from `comm_t%split`; a communicator spanning nodes aborts inside MPI.
+      !! Rank 0 of `comm` requests the whole array and every other rank requests
+      !! 0 bytes; then every rank queries rank 0's segment, so `baseptr` points
+      !! at the SAME memory on all ranks. Sizes are `integer(int64)`: the
+      !! element count may exceed 2**31-1.
+      !!
+      !! The caller's pointer must itself be declared `contiguous`, otherwise
+      !! this generic does not resolve. Open MPI backs the segment with a file
+      !! in /dev/shm, so the node's tmpfs must be large enough for it.
+      !!
+      !! The window holds a passive-target epoch (`MPI_Win_lock_all`) from here
+      !! to `finalize`, which is what makes `win%sync()` legal. To publish
+      !! stores: the writer calls `win%sync()`, all ranks barrier on `comm`,
+      !! and each reader calls `win%sync()` before reading. A barrier alone is
+      !! not enough on weakly ordered hardware.
       !!
       !! A zero element count is legal. `baseptr` is then associated with a
       !! zero-size array and the window is still created, so the collective
@@ -2247,6 +2308,22 @@ contains
 
       call MPI_Win_unlock_all(this%m_win, ierr)
    end subroutine win_unlock_all
+
+   subroutine win_sync(this)
+      !! Synchronise the private and public copies of the window (MPI_Win_sync)
+      !!
+      !! The memory barrier a shared window needs: stores made through a
+      !! `win_allocate_shared` pointer are visible to another rank only after
+      !! the writer calls `sync`, the ranks synchronise (a barrier on the node
+      !! communicator), and the reader calls `sync`. A barrier alone does not
+      !! order memory on weakly ordered hardware such as ARM. MPI requires a
+      !! passive-target epoch, which `win_allocate_shared` opens for you; on a
+      !! window from `win_allocate` or `win_create` call `lock_all` first.
+      class(win_t), intent(in) :: this
+      integer :: ierr
+
+      call MPI_Win_sync(this%m_win, ierr)
+   end subroutine win_sync
 
    !! Flush pending RMA operations to a specific rank
    subroutine win_flush(this, rank)
@@ -2628,8 +2705,10 @@ contains
       integer :: ierr
 
       if (this%is_valid .and. this%m_win /= MPI_WIN_NULL) then
+         if (this%is_shared) call MPI_Win_unlock_all(this%m_win, ierr)
          call MPI_Win_free(this%m_win, ierr)
          this%is_valid = .false.
+         this%is_shared = .false.
          this%m_win = MPI_WIN_NULL
       end if
    end subroutine win_finalize

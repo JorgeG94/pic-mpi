@@ -144,6 +144,8 @@ def body(p):
                 '      win%is_valid = .true.']
         out += ['      baseptr(1:dim1, 1:dim2) => p'] if two_d else ['      baseptr => p']
         return out
+    if n == 'win_sync':
+        return ['      ! One rank, one address space: nothing to make visible.']
     if n == 'win_finalize':
         return ['      ! Only a shared window can exist here, and it owns its memory.',
                 '      if (associated(this%m_owned)) deallocate (this%m_owned)',
@@ -382,7 +384,7 @@ empty = []
 for p in procs:
     b = body(p)
     if not [x for x in b if x.strip() and not x.strip().startswith('!')]:
-        if not re.match(r'comm_bcast_|comm_barrier|comm_finalize|pic_mpi_finalize|request_wait|wait_all|waitall|allreduce_', p['name']):
+        if not re.match(r'comm_bcast_|win_sync|comm_barrier|comm_finalize|pic_mpi_finalize|request_wait|wait_all|waitall|allreduce_', p['name']):
             empty.append(p['name'])
 if empty:
     print('EMPTY BODIES (classify these):', ', '.join(empty))

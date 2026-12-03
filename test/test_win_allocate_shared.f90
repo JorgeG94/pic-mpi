@@ -30,6 +30,7 @@ program test_win_allocate_shared
    call test_2d()
    call test_zero_size()
    call test_integers()
+   call test_last_rank_writes()
 
    call world_comm%barrier()
 
@@ -63,6 +64,14 @@ contains
       ok = transfer(a, 0_int64) == transfer(b, 0_int64)
    end function same_bits
 
+   !> Writer side done: make the stores visible, meet, then see them
+   subroutine publish(win)
+      type(win_t), intent(in) :: win
+      call win%sync()
+      call node_comm%barrier()
+      call win%sync()
+   end subroutine publish
+
    subroutine report(name, ok)
       character(*), intent(in) :: name
       logical, intent(in) :: ok
@@ -91,7 +100,7 @@ contains
             ptr(i) = pattern(i)
          end do
       end if
-      call node_comm%barrier()
+      call publish(win)
 
       if (ok) then
          do i = 1, LENGTH
@@ -124,7 +133,7 @@ contains
             end do
          end do
       end if
-      call node_comm%barrier()
+      call publish(win)
 
       if (ok) then
          do j = 1, N2
@@ -184,7 +193,9 @@ contains
             psp(i) = real(i)*0.5
          end do
       end if
-      call node_comm%barrier()
+      call publish(w32)
+      call publish(w64)
+      call publish(wsp)
 
       ok = .true.
       do i = 1, LENGTH
@@ -200,5 +211,34 @@ contains
       nullify (p32, p64, psp)
       call report("int32, int64 and sp 1D shared windows", ok)
    end subroutine test_integers
+
+   !> The writer is the LAST rank, so rank 0 -- whose segment it is -- must
+   !! also see another rank's stores, not only its own.
+   subroutine test_last_rank_writes()
+      integer(int64), parameter :: LENGTH = 2049_int64
+      real(dp), pointer, contiguous :: ptr(:)
+      type(win_t) :: win
+      integer(int64) :: i
+      logical :: ok
+
+      call win_allocate_shared(node_comm, LENGTH, ptr, win)
+
+      if (node_comm%rank() == node_comm%size() - 1) then
+         do i = 1, LENGTH
+            ptr(i) = pattern(i)
+         end do
+      end if
+      call publish(win)
+
+      ok = .true.
+      do i = 1, LENGTH
+         if (.not. same_bits(ptr(i), pattern(i))) ok = .false.
+      end do
+      call node_comm%barrier()
+
+      call win%finalize()
+      nullify (ptr)
+      call report("stores by the last rank are seen by every rank, rank 0 included", ok)
+   end subroutine test_last_rank_writes
 
 end program test_win_allocate_shared

@@ -169,6 +169,11 @@ module pic_mpi_serial
       procedure :: rput_i64 => win_rput_i64
       procedure :: accumulate_i64 => win_accumulate_i64
       procedure :: fetch_and_add_i64 => win_fetch_and_add_i64
+      ! Patches of a matrix, and single scattered elements
+      procedure :: get_dp_patch => win_get_dp_patch
+      procedure :: put_dp_patch => win_put_dp_patch
+      procedure :: accumulate_dp_patch => win_accumulate_dp_patch
+      procedure :: accumulate_dp_indexed => win_accumulate_dp_indexed
       procedure :: finalize => win_finalize
    end type win_t
 
@@ -272,6 +277,11 @@ module pic_mpi_serial
       module procedure :: comm_bcast_real_dp_array
       module procedure :: comm_bcast_real_sp
       module procedure :: comm_bcast_real_sp_array
+      module procedure :: comm_bcast_integer_array
+      module procedure :: comm_bcast_integer64_array
+      module procedure :: comm_bcast_logical
+      module procedure :: comm_bcast_real_dp_array_large
+      module procedure :: comm_bcast_integer64_array_large
    end interface bcast
 
    interface isend
@@ -329,6 +339,8 @@ module pic_mpi_serial
       module procedure create_win_allocate_sp_1d
       module procedure create_win_allocate_i32_1d
       module procedure create_win_allocate_i64_1d
+      module procedure create_win_allocate_dp_1d_large
+      module procedure create_win_allocate_i64_1d_large
    end interface win_allocate
 
    interface win_allocate_shared
@@ -350,6 +362,10 @@ module pic_mpi_serial
       module procedure :: allreduce_dp_array_to
       module procedure :: allreduce_sp_to
       module procedure :: allreduce_sp_array_to
+      module procedure :: allreduce_i64
+      module procedure :: allreduce_i64_array
+      module procedure :: allreduce_dp_array_large
+      module procedure :: allreduce_i64_array_large
    end interface allreduce
 
 contains
@@ -482,11 +498,13 @@ contains
       new_comm = this
    end function comm_split_shared
 
-   function comm_split_by_color(this, color) result(new_comm)
+   function comm_split_by_color(this, color, key) result(new_comm)
    !! Partitions the communicator into disjoint subgroups based on color.
    !! Processes with the same color end up in the same new communicator.
+   !! Ranks there are ordered by `key`, 0 when absent, then by rank in this one.
       class(comm_t), intent(in) :: this
       integer, intent(in) :: color
+      integer, intent(in), optional :: key
       type(comm_t) :: new_comm
       type(MPI_Comm) :: mpi_comm_new
       integer(int32) :: ierr
@@ -1122,6 +1140,70 @@ contains
       ! One rank: the data is already where it needs to be.
    end subroutine comm_bcast_real_sp_array
 
+   subroutine comm_bcast_integer_array(comm, buffer, count, root)
+      !! Broadcasts an int32 array from root process to all processes in communicator
+      type(comm_t), intent(in) :: comm
+      integer(int32), intent(inout) :: buffer(:)
+      integer(int32), intent(in) :: count
+      integer(int32), intent(in) :: root
+
+      ! One rank: the buffer already holds what a broadcast would
+      ! deliver to it.
+      return
+   end subroutine comm_bcast_integer_array
+
+   subroutine comm_bcast_integer64_array(comm, buffer, count, root)
+      !! Broadcasts an int64 array from root process to all processes in communicator
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(inout) :: buffer(:)
+      integer(int32), intent(in) :: count
+      integer(int32), intent(in) :: root
+
+      ! One rank: the buffer already holds what a broadcast would
+      ! deliver to it.
+      return
+   end subroutine comm_bcast_integer64_array
+
+   subroutine comm_bcast_logical(comm, buffer, count, root)
+      !! Broadcasts logical data from root process to all processes in communicator
+      type(comm_t), intent(in) :: comm
+      logical, intent(inout) :: buffer
+      integer(int32), intent(in) :: count
+      integer(int32), intent(in) :: root
+
+      ! One rank: the buffer already holds what a broadcast would
+      ! deliver to it.
+      return
+   end subroutine comm_bcast_logical
+
+   subroutine comm_bcast_real_dp_array_large(comm, buffer, count, root)
+      !! Broadcasts a double precision array from root process to all processes in communicator
+      !!
+      !! `count` may exceed what an MPI count holds.
+      type(comm_t), intent(in) :: comm
+      real(dp), intent(inout) :: buffer(:)
+      integer(int64), intent(in) :: count
+      integer(int32), intent(in) :: root
+
+      ! One rank: the buffer already holds what a broadcast would
+      ! deliver to it.
+      return
+   end subroutine comm_bcast_real_dp_array_large
+
+   subroutine comm_bcast_integer64_array_large(comm, buffer, count, root)
+      !! Broadcasts an int64 array from root process to all processes in communicator
+      !!
+      !! `count` may exceed what an MPI count holds.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(inout) :: buffer(:)
+      integer(int64), intent(in) :: count
+      integer(int32), intent(in) :: root
+
+      ! One rank: the buffer already holds what a broadcast would
+      ! deliver to it.
+      return
+   end subroutine comm_bcast_integer64_array_large
+
    subroutine get_processor_name(name, namelen)
       !! Retrieves the name of the processor
       character(len=*), intent(inout) :: name
@@ -1735,6 +1817,38 @@ contains
       ! stopping for, not one to hide by returning quietly.
       error stop "pic_mpi_serial: create_win_allocate_i64_1d needs a peer rank"
    end subroutine create_win_allocate_i64_1d
+
+   subroutine create_win_allocate_dp_1d_large(comm, length, baseptr, win)
+      !! Allocates window memory for a double precision 1D array with an int64 length
+      !!
+      !! `length` is this rank's own and may be zero, in which case `baseptr`
+      !! is associated with an empty array.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      real(dp), pointer, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+
+      ! A single rank has no peer. Reaching this means the caller
+      ! did not take its `size() == 1` path -- which is a bug worth
+      ! stopping for, not one to hide by returning quietly.
+      error stop "pic_mpi_serial: create_win_allocate_dp_1d_large needs a peer rank"
+   end subroutine create_win_allocate_dp_1d_large
+
+   subroutine create_win_allocate_i64_1d_large(comm, length, baseptr, win)
+      !! Allocates window memory for an int64 1D array with an int64 length
+      !!
+      !! `length` is this rank's own and may be zero, in which case `baseptr`
+      !! is associated with an empty array.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      integer(int64), pointer, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+
+      ! A single rank has no peer. Reaching this means the caller
+      ! did not take its `size() == 1` path -- which is a bug worth
+      ! stopping for, not one to hide by returning quietly.
+      error stop "pic_mpi_serial: create_win_allocate_i64_1d_large needs a peer rank"
+   end subroutine create_win_allocate_i64_1d_large
 
    subroutine create_win_allocate_sp_1d(comm, length, baseptr, win)
       use iso_c_binding, only: c_ptr, c_f_pointer
@@ -2426,6 +2540,91 @@ contains
       error stop "pic_mpi_serial: win_fetch_and_add_i64 needs a peer rank"
    end subroutine win_fetch_and_add_i64
 
+   subroutine win_get_dp_patch(this, target_rank, target_disp, nrow, ncol, target_ld, buffer)
+      !! Gets an nrow by ncol patch from a matrix stored in the target's window
+      !!
+      !! `target_disp` is the 0-based displacement of the patch's first element
+      !! and `target_ld` the leading dimension of the matrix it is part of.
+      !! `buffer` holds the patch without gaps, column by column, and must not
+      !! be read before the operation is completed, for example by `flush`.
+      !! The patch may hold more elements than an MPI count does.
+      class(win_t), intent(in) :: this
+      integer(int32), intent(in) :: target_rank
+      integer(MPI_ADDRESS_KIND), intent(in) :: target_disp
+      integer(int64), intent(in) :: nrow, ncol, target_ld
+      real(dp), intent(out) :: buffer(*)
+      integer(MPI_ADDRESS_KIND) :: disp
+
+      ! A single rank has no peer. Reaching this means the caller
+      ! did not take its `size() == 1` path -- which is a bug worth
+      ! stopping for, not one to hide by returning quietly.
+      error stop "pic_mpi_serial: win_get_dp_patch needs a peer rank"
+   end subroutine win_get_dp_patch
+
+   subroutine win_put_dp_patch(this, target_rank, target_disp, nrow, ncol, target_ld, buffer)
+      !! Puts an nrow by ncol patch into a matrix stored in the target's window
+      !!
+      !! `target_disp` is the 0-based displacement of the patch's first element
+      !! and `target_ld` the leading dimension of the matrix it is part of.
+      !! `buffer` holds the patch without gaps, column by column, and must not
+      !! be changed before the operation is completed, for example by `flush`.
+      !! The patch may hold more elements than an MPI count does.
+      class(win_t), intent(in) :: this
+      integer(int32), intent(in) :: target_rank
+      integer(MPI_ADDRESS_KIND), intent(in) :: target_disp
+      integer(int64), intent(in) :: nrow, ncol, target_ld
+      real(dp), intent(in) :: buffer(*)
+      integer(MPI_ADDRESS_KIND) :: disp
+
+      ! A single rank has no peer. Reaching this means the caller
+      ! did not take its `size() == 1` path -- which is a bug worth
+      ! stopping for, not one to hide by returning quietly.
+      error stop "pic_mpi_serial: win_put_dp_patch needs a peer rank"
+   end subroutine win_put_dp_patch
+
+   subroutine win_accumulate_dp_patch(this, target_rank, target_disp, nrow, ncol, target_ld, buffer, op)
+      !! Accumulates an nrow by ncol patch into a matrix stored in the target's window
+      !!
+      !! `target_disp` is the 0-based displacement of the patch's first element
+      !! and `target_ld` the leading dimension of the matrix it is part of.
+      !! `buffer` holds the patch without gaps, column by column, and must not
+      !! be changed before the operation is completed, for example by `flush`.
+      !! The patch may hold more elements than an MPI count does.
+      class(win_t), intent(in) :: this
+      integer(int32), intent(in) :: target_rank
+      integer(MPI_ADDRESS_KIND), intent(in) :: target_disp
+      integer(int64), intent(in) :: nrow, ncol, target_ld
+      real(dp), intent(in) :: buffer(*)
+      type(MPI_Op), intent(in), optional :: op
+      integer(MPI_ADDRESS_KIND) :: disp
+
+      ! A single rank has no peer. Reaching this means the caller
+      ! did not take its `size() == 1` path -- which is a bug worth
+      ! stopping for, not one to hide by returning quietly.
+      error stop "pic_mpi_serial: win_accumulate_dp_patch needs a peer rank"
+   end subroutine win_accumulate_dp_patch
+
+   subroutine win_accumulate_dp_indexed(this, target_rank, target_disps, count, buffer, op)
+      !! Accumulates single elements into scattered places of the target's window
+      !!
+      !! Element `i` of `buffer` goes to the 0-based displacement
+      !! `target_disps(i)`. The displacements must be DISTINCT: MPI does not
+      !! define the result when one operation updates a location twice, so add
+      !! up duplicates first. `buffer` must not be changed before the operation
+      !! is completed, for example by `flush`.
+      class(win_t), intent(in) :: this
+      integer(int32), intent(in) :: target_rank
+      integer(MPI_ADDRESS_KIND), intent(in) :: target_disps(*)
+      integer(int32), intent(in) :: count
+      real(dp), intent(in) :: buffer(*)
+      type(MPI_Op), intent(in), optional :: op
+
+      ! A single rank has no peer. Reaching this means the caller
+      ! did not take its `size() == 1` path -- which is a bug worth
+      ! stopping for, not one to hide by returning quietly.
+      error stop "pic_mpi_serial: win_accumulate_dp_indexed needs a peer rank"
+   end subroutine win_accumulate_dp_indexed
+
    subroutine win_finalize(this)
       class(win_t), intent(inout) :: this
       integer(int32) :: ierr
@@ -2569,5 +2768,56 @@ contains
 
       recvbuf(1:n) = sendbuf(1:n)
    end subroutine allreduce_sp_array_to
+
+   subroutine allreduce_i64(comm, buffer, op)
+      !! In-place global reduction of an int64 scalar, a sum unless `op` says otherwise
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(inout) :: buffer
+      type(MPI_Op), intent(in), optional :: op
+
+      ! One rank: the reduced result is this rank's own
+      ! contribution.
+      return
+   end subroutine allreduce_i64
+
+   subroutine allreduce_i64_array(comm, buffer, count, op)
+      !! In-place global reduction of an int64 array, a sum unless `op` says otherwise
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(inout) :: buffer(:)
+      integer, intent(in), optional :: count
+      type(MPI_Op), intent(in), optional :: op
+
+      ! One rank: the reduced result is this rank's own
+      ! contribution.
+      return
+   end subroutine allreduce_i64_array
+
+   subroutine allreduce_dp_array_large(comm, buffer, count, op)
+      !! In-place global reduction of a double precision array with an int64 count
+      !!
+      !! `count` may exceed what an MPI count holds.
+      type(comm_t), intent(in) :: comm
+      real(dp), intent(inout) :: buffer(:)
+      integer(int64), intent(in) :: count
+      type(MPI_Op), intent(in), optional :: op
+
+      ! One rank: the reduced result is this rank's own
+      ! contribution.
+      return
+   end subroutine allreduce_dp_array_large
+
+   subroutine allreduce_i64_array_large(comm, buffer, count, op)
+      !! In-place global reduction of an int64 array with an int64 count
+      !!
+      !! `count` may exceed what an MPI count holds.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(inout) :: buffer(:)
+      integer(int64), intent(in) :: count
+      type(MPI_Op), intent(in), optional :: op
+
+      ! One rank: the reduced result is this rank's own
+      ! contribution.
+      return
+   end subroutine allreduce_i64_array_large
 
 end module pic_mpi_serial

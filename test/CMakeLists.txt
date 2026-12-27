@@ -55,6 +55,7 @@ add_mpi_test(test_rma_get_put 2)
 add_mpi_test(test_rma_nonblocking 2)
 add_mpi_test(test_rma_accumulate 2)
 add_mpi_test(test_collectives 2)
+add_mpi_test(test_collectives_int64 2)
 # add_mpi_test(test_communicators 2)
 add_mpi_test(test_point_to_point 2)
 
@@ -74,6 +75,9 @@ add_mpi_test(test_comm_from_handle 2)
 # reads PRTE_MCA_rmaps_default_mapping_policy instead. MPICH ignores both and
 # oversubscribes by default.
 if(NOT PIC_MPICH_PERLMUTTER AND NOT PIC_USE_VAPAA)
+  # Patches need win_allocate, and datatype constructors vapaa does not have
+  add_mpi_test(test_rma_patches 2)
+
   add_mpi_test(test_win_allocate_shared 2)
   foreach(_np 1 4)
     add_test(

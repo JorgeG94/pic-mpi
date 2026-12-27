@@ -8,7 +8,7 @@
 !! Deliberately NOT run under `mpirun`: the point of this build is that there
 !! is no MPI to launch it with.
 program test_serial
-   use pic_types, only: int32, dp
+   use pic_types, only: int32, int64, dp
    use pic_mpi_lib, only: comm_t, comm_world, comm_from_handle, pic_mpi_init, pic_mpi_finalize, &
                           bcast, allgather, allreduce, iprobe, MPI_Status, &
                           MPI_ANY_SOURCE, MPI_ANY_TAG
@@ -18,7 +18,8 @@ program test_serial
    type(MPI_Status) :: status
    integer(int32) :: ivalue, mine, gathered(1)
    real(dp) :: dvalue, dsend(3), drecv(3)
-   logical :: pending
+   integer(int64) :: lvalue, larray(3)
+   logical :: pending, flag
    integer :: failures
 
    failures = 0
@@ -40,6 +41,23 @@ program test_serial
    ivalue = 42_int32
    call bcast(comm, ivalue, 1_int32, 0_int32)
    call expect(ivalue == 42_int32, "a broadcast leaves the buffer alone")
+
+   larray = [1_int64, 2_int64, 3_int64]
+   dsend = [1.0_dp, 2.0_dp, 3.0_dp]
+   flag = .true.
+   call bcast(comm, larray, 3_int32, 0_int32)
+   call bcast(comm, larray, 3_int64, 0_int32)
+   call bcast(comm, dsend, 3_int64, 0_int32)
+   call bcast(comm, flag, 1_int32, 0_int32)
+   lvalue = 5000000000_int64
+   call allreduce(comm, lvalue)
+   call allreduce(comm, larray)
+   call allreduce(comm, larray, 3_int64)
+   call allreduce(comm, dsend, 3_int64)
+   call expect(flag .and. lvalue == 5000000000_int64 .and. all(larray == [1_int64, 2_int64, 3_int64]) &
+               .and. all(dsend == [1.0_dp, 2.0_dp, 3.0_dp]), "int64 and logical collectives leave the data alone")
+   again = comm%split_by(3, key=-1)
+   call expect(again%size() == 1, "split_by with a key returns the one rank")
 
    ! --- a gather returns this rank's own contribution -----------------------
    !

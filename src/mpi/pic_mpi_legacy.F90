@@ -22,7 +22,8 @@ module pic_mpi
                   MPI_Win_lock_all, MPI_Win_unlock_all, MPI_Win_flush, MPI_Win_flush_all, &
                   MPI_Rget, MPI_Rput, MPI_Win_allocate, MPI_Win_allocate_shared, MPI_Win_shared_query, MPI_Win_sync, &
                   MPI_Accumulate, MPI_Fetch_and_op, MPI_Allreduce, MPI_ADDRESS_KIND, &
-                  MPI_LOCK_SHARED, MPI_SUM, MPI_MIN, MPI_MAX, MPI_IN_PLACE, MPI_REAL
+                  MPI_LOCK_SHARED, MPI_SUM, MPI_MIN, MPI_MAX, MPI_IN_PLACE, MPI_REAL, &
+                  MPI_Type_create_hvector, MPI_Type_create_hindexed_block, MPI_Type_commit, MPI_Type_free
    implicit none
    private
 
@@ -59,6 +60,11 @@ module pic_mpi
       integer :: MPI_ERROR = 0 !! Error code
       integer :: internal(3) = 0 !! Additional status fields
    end type MPI_Status
+
+   integer(int64), parameter :: max_chunk = 2_int64**24
+      !! Most elements given to one MPI call by the routines with int64 counts
+   integer(int64), parameter :: dp_bytes = storage_size(1.0_dp)/8
+      !! Size of a double precision number in bytes
 
    type :: request_t
    !! Request type for non-blocking MPI operations
@@ -115,10 +121,15 @@ module pic_mpi
       procedure :: rput_i64 => win_rput_i64
       procedure :: accumulate_i64 => win_accumulate_i64
       procedure :: fetch_and_add_i64 => win_fetch_and_add_i64
+      ! Patches of a matrix, and single scattered elements
+      procedure :: get_dp_patch => win_get_dp_patch
+      procedure :: put_dp_patch => win_put_dp_patch
+      procedure :: accumulate_dp_patch => win_accumulate_dp_patch
+      procedure :: accumulate_dp_indexed => win_accumulate_dp_indexed
       procedure :: finalize => win_finalize
    end type win_t
 
-   ! Targets for the zero-size case of win_allocate_shared: a pointer cannot be
+   ! Targets for the zero-size case of window allocation: a pointer cannot be
    ! associated with nothing, and the address MPI hands back for 0 bytes is not
    ! one to build an array on.
    real(dp), target, save :: empty_dp(0)
@@ -225,6 +236,11 @@ module pic_mpi
       module procedure :: comm_bcast_real_dp_array
       module procedure :: comm_bcast_real_sp
       module procedure :: comm_bcast_real_sp_array
+      module procedure :: comm_bcast_integer_array
+      module procedure :: comm_bcast_integer64_array
+      module procedure :: comm_bcast_logical
+      module procedure :: comm_bcast_real_dp_array_large
+      module procedure :: comm_bcast_integer64_array_large
    end interface bcast
 
    interface isend
@@ -283,6 +299,8 @@ module pic_mpi
       module procedure create_win_allocate_sp_1d
       module procedure create_win_allocate_i32_1d
       module procedure create_win_allocate_i64_1d
+      module procedure create_win_allocate_dp_1d_large
+      module procedure create_win_allocate_i64_1d_large
    end interface win_allocate
 
    interface win_allocate_shared
@@ -305,6 +323,10 @@ module pic_mpi
       module procedure :: allreduce_dp_array_to
       module procedure :: allreduce_sp_to
       module procedure :: allreduce_sp_array_to
+      module procedure :: allreduce_i64
+      module procedure :: allreduce_i64_array
+      module procedure :: allreduce_dp_array_large
+      module procedure :: allreduce_i64_array_large
    end interface allreduce
 
 contains
@@ -459,19 +481,24 @@ contains
       new_comm = create_comm_from_mpi(mpi_comm_new)
    end function comm_split_shared
 
-   function comm_split_by_color(this, color) result(new_comm)
+   function comm_split_by_color(this, color, key) result(new_comm)
+   !! Ranks there are ordered by `key`, 0 when absent, then by rank in this one.
       class(comm_t), intent(in) :: this
       integer, intent(in) :: color
+      integer, intent(in), optional :: key
       type(comm_t) :: new_comm
       integer :: mpi_comm_new
-      integer(int32) :: ierr
+      integer(int32) :: ierr, key_used
 
       if (.not. this%is_valid) then
          new_comm = comm_null()
          return
       end if
 
-      call MPI_Comm_split(this%m_comm, color, 0_int32, mpi_comm_new, ierr)
+      key_used = 0
+      if (present(key)) key_used = key
+
+      call MPI_Comm_split(this%m_comm, color, key_used, mpi_comm_new, ierr)
       new_comm = create_comm_from_mpi(mpi_comm_new)
    end function comm_split_by_color
 
@@ -1131,6 +1158,81 @@ contains
 
       call MPI_Bcast(buffer, count, MPI_REAL, root, comm%m_comm, ierr)
    end subroutine comm_bcast_real_sp_array
+
+   subroutine comm_bcast_integer_array(comm, buffer, count, root)
+      !! Broadcasts an int32 array from root process to all processes in communicator
+      type(comm_t), intent(in) :: comm
+      integer(int32), intent(inout) :: buffer(:)
+      integer(int32), intent(in) :: count
+      integer(int32), intent(in) :: root
+      integer(int32) :: ierr
+
+      call MPI_Bcast(buffer, count, MPI_INTEGER, root, comm%m_comm, ierr)
+   end subroutine comm_bcast_integer_array
+
+   subroutine comm_bcast_integer64_array(comm, buffer, count, root)
+      !! Broadcasts an int64 array from root process to all processes in communicator
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(inout) :: buffer(:)
+      integer(int32), intent(in) :: count
+      integer(int32), intent(in) :: root
+      integer(int32) :: ierr
+
+      call MPI_Bcast(buffer, count, MPI_INTEGER8, root, comm%m_comm, ierr)
+   end subroutine comm_bcast_integer64_array
+
+   subroutine comm_bcast_logical(comm, buffer, count, root)
+      !! Broadcasts logical data from root process to all processes in communicator
+      type(comm_t), intent(in) :: comm
+      logical, intent(inout) :: buffer
+      integer(int32), intent(in) :: count
+      integer(int32), intent(in) :: root
+      integer(int32) :: ierr
+
+      call MPI_Bcast(buffer, count, MPI_LOGICAL, root, comm%m_comm, ierr)
+   end subroutine comm_bcast_logical
+
+   subroutine comm_bcast_real_dp_array_large(comm, buffer, count, root)
+      !! Broadcasts a double precision array from root process to all processes in communicator
+      !!
+      !! `count` may exceed what an MPI count holds: the data goes out in
+      !! pieces of at most `max_chunk` elements.
+      type(comm_t), intent(in) :: comm
+      real(dp), intent(inout) :: buffer(:)
+      integer(int64), intent(in) :: count
+      integer(int32), intent(in) :: root
+      integer(int64) :: first, last
+      integer(int32) :: ierr
+
+      first = 1_int64
+      do while (first <= count)
+         last = min(count, first + max_chunk - 1_int64)
+         call MPI_Bcast(buffer(first:last), int(last - first + 1_int64, int32), MPI_DOUBLE_PRECISION, &
+                        root, comm%m_comm, ierr)
+         first = last + 1_int64
+      end do
+   end subroutine comm_bcast_real_dp_array_large
+
+   subroutine comm_bcast_integer64_array_large(comm, buffer, count, root)
+      !! Broadcasts an int64 array from root process to all processes in communicator
+      !!
+      !! `count` may exceed what an MPI count holds: the data goes out in
+      !! pieces of at most `max_chunk` elements.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(inout) :: buffer(:)
+      integer(int64), intent(in) :: count
+      integer(int32), intent(in) :: root
+      integer(int64) :: first, last
+      integer(int32) :: ierr
+
+      first = 1_int64
+      do while (first <= count)
+         last = min(count, first + max_chunk - 1_int64)
+         call MPI_Bcast(buffer(first:last), int(last - first + 1_int64, int32), MPI_INTEGER8, &
+                        root, comm%m_comm, ierr)
+         first = last + 1_int64
+      end do
+   end subroutine comm_bcast_integer64_array_large
 
    subroutine get_processor_name(name, namelen)
       character(len=*), intent(inout) :: name
@@ -1945,6 +2047,60 @@ contains
       win%is_valid = .true.
    end subroutine create_win_allocate_i64_1d
 
+   subroutine create_win_allocate_dp_1d_large(comm, length, baseptr, win)
+      !! Allocates window memory for a double precision 1D array with an int64 length
+      !!
+      !! `length` is this rank's own and may be zero, in which case `baseptr`
+      !! is associated with an empty array.
+      use iso_c_binding, only: c_ptr, c_f_pointer
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      real(dp), pointer, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+      type(c_ptr) :: cptr
+      integer(MPI_ADDRESS_KIND) :: win_size
+      integer(int32) :: disp_unit, ierr
+
+      disp_unit = int(storage_size(1.0_dp)/8_int32, int32)
+      win_size = int(length, MPI_ADDRESS_KIND)*int(disp_unit, MPI_ADDRESS_KIND)
+
+      call MPI_Win_allocate(win_size, disp_unit, MPI_INFO_NULL, &
+                            comm%get(), cptr, win%m_win, ierr)
+      if (length > 0_int64) then
+         call c_f_pointer(cptr, baseptr, [length])
+      else
+         baseptr => empty_dp
+      end if
+      win%is_valid = .true.
+   end subroutine create_win_allocate_dp_1d_large
+
+   subroutine create_win_allocate_i64_1d_large(comm, length, baseptr, win)
+      !! Allocates window memory for an int64 1D array with an int64 length
+      !!
+      !! `length` is this rank's own and may be zero, in which case `baseptr`
+      !! is associated with an empty array.
+      use iso_c_binding, only: c_ptr, c_f_pointer
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(in) :: length
+      integer(int64), pointer, intent(out) :: baseptr(:)
+      type(win_t), intent(out) :: win
+      type(c_ptr) :: cptr
+      integer(MPI_ADDRESS_KIND) :: win_size
+      integer(int32) :: disp_unit, ierr
+
+      disp_unit = int(storage_size(1_int64)/8_int32, int32)
+      win_size = int(length, MPI_ADDRESS_KIND)*int(disp_unit, MPI_ADDRESS_KIND)
+
+      call MPI_Win_allocate(win_size, disp_unit, MPI_INFO_NULL, &
+                            comm%get(), cptr, win%m_win, ierr)
+      if (length > 0_int64) then
+         call c_f_pointer(cptr, baseptr, [length])
+      else
+         baseptr => empty_i64
+      end if
+      win%is_valid = .true.
+   end subroutine create_win_allocate_i64_1d_large
+
    subroutine shared_window_alloc(comm, full_bytes, disp_unit, cptr, win)
       !! Shared-window allocation common to every `win_allocate_shared` type
       !!
@@ -2696,6 +2852,243 @@ contains
                             target_rank, target_disp, MPI_SUM, this%m_win, ierr)
    end subroutine win_fetch_and_add_i64
 
+   subroutine win_get_dp_patch(this, target_rank, target_disp, nrow, ncol, target_ld, buffer)
+      !! Gets an nrow by ncol patch from a matrix stored in the target's window
+      !!
+      !! `target_disp` is the 0-based displacement of the patch's first element
+      !! and `target_ld` the leading dimension of the matrix it is part of.
+      !! `buffer` holds the patch without gaps, column by column, and must not
+      !! be read before the operation is completed, for example by `flush`.
+      !! The patch may hold more elements than an MPI count does.
+      class(win_t), intent(in) :: this
+      integer(int32), intent(in) :: target_rank
+      integer(MPI_ADDRESS_KIND), intent(in) :: target_disp
+      integer(int64), intent(in) :: nrow, ncol, target_ld
+      real(dp), intent(out) :: buffer(*)
+      integer :: patch_type
+      integer(MPI_ADDRESS_KIND) :: disp
+      integer(int64) :: nseg, seglen, iseg, first, last, batch, jcol, n
+      integer(int32) :: ierr
+
+      if (nrow <= 0_int64 .or. ncol <= 0_int64) return
+
+      if (nrow == target_ld .or. ncol == 1_int64 .or. nrow > max_chunk) then
+         ! Contiguous on both sides, as a whole or column by column
+         if (nrow == target_ld) then
+            nseg = 1_int64
+            seglen = nrow*ncol
+         else
+            nseg = ncol
+            seglen = nrow
+         end if
+         do iseg = 0_int64, nseg - 1_int64
+            first = 1_int64
+            do while (first <= seglen)
+               last = min(seglen, first + max_chunk - 1_int64)
+               n = last - first + 1_int64
+               disp = target_disp + int(iseg*target_ld + first - 1_int64, MPI_ADDRESS_KIND)
+               call MPI_Get(buffer(iseg*nrow + first:iseg*nrow + last), int(n, int32), MPI_DOUBLE_PRECISION, &
+                            target_rank, disp, int(n, int32), MPI_DOUBLE_PRECISION, &
+                            this%m_win, ierr)
+               first = last + 1_int64
+            end do
+         end do
+         return
+      end if
+
+      ! As many columns at a time as keep the element count within max_chunk
+      batch = max_chunk/nrow
+      jcol = 0_int64
+      do while (jcol < ncol)
+         n = min(batch, ncol - jcol)
+         disp = target_disp + int(jcol*target_ld, MPI_ADDRESS_KIND)
+         call MPI_Type_create_hvector(int(n, int32), int(nrow, int32), &
+                                      int(target_ld*dp_bytes, MPI_ADDRESS_KIND), &
+                                      MPI_DOUBLE_PRECISION, patch_type, ierr)
+         call MPI_Type_commit(patch_type, ierr)
+         call MPI_Get(buffer(jcol*nrow + 1_int64:(jcol + n)*nrow), int(n*nrow, int32), MPI_DOUBLE_PRECISION, &
+                      target_rank, disp, 1, patch_type, &
+                      this%m_win, ierr)
+         ! MPI keeps the type alive until the pending operation is done with it
+         call MPI_Type_free(patch_type, ierr)
+         jcol = jcol + n
+      end do
+   end subroutine win_get_dp_patch
+
+   subroutine win_put_dp_patch(this, target_rank, target_disp, nrow, ncol, target_ld, buffer)
+      !! Puts an nrow by ncol patch into a matrix stored in the target's window
+      !!
+      !! `target_disp` is the 0-based displacement of the patch's first element
+      !! and `target_ld` the leading dimension of the matrix it is part of.
+      !! `buffer` holds the patch without gaps, column by column, and must not
+      !! be changed before the operation is completed, for example by `flush`.
+      !! The patch may hold more elements than an MPI count does.
+      class(win_t), intent(in) :: this
+      integer(int32), intent(in) :: target_rank
+      integer(MPI_ADDRESS_KIND), intent(in) :: target_disp
+      integer(int64), intent(in) :: nrow, ncol, target_ld
+      real(dp), intent(in) :: buffer(*)
+      integer :: patch_type
+      integer(MPI_ADDRESS_KIND) :: disp
+      integer(int64) :: nseg, seglen, iseg, first, last, batch, jcol, n
+      integer(int32) :: ierr
+
+      if (nrow <= 0_int64 .or. ncol <= 0_int64) return
+
+      if (nrow == target_ld .or. ncol == 1_int64 .or. nrow > max_chunk) then
+         ! Contiguous on both sides, as a whole or column by column
+         if (nrow == target_ld) then
+            nseg = 1_int64
+            seglen = nrow*ncol
+         else
+            nseg = ncol
+            seglen = nrow
+         end if
+         do iseg = 0_int64, nseg - 1_int64
+            first = 1_int64
+            do while (first <= seglen)
+               last = min(seglen, first + max_chunk - 1_int64)
+               n = last - first + 1_int64
+               disp = target_disp + int(iseg*target_ld + first - 1_int64, MPI_ADDRESS_KIND)
+               call MPI_Put(buffer(iseg*nrow + first:iseg*nrow + last), int(n, int32), MPI_DOUBLE_PRECISION, &
+                            target_rank, disp, int(n, int32), MPI_DOUBLE_PRECISION, &
+                            this%m_win, ierr)
+               first = last + 1_int64
+            end do
+         end do
+         return
+      end if
+
+      ! As many columns at a time as keep the element count within max_chunk
+      batch = max_chunk/nrow
+      jcol = 0_int64
+      do while (jcol < ncol)
+         n = min(batch, ncol - jcol)
+         disp = target_disp + int(jcol*target_ld, MPI_ADDRESS_KIND)
+         call MPI_Type_create_hvector(int(n, int32), int(nrow, int32), &
+                                      int(target_ld*dp_bytes, MPI_ADDRESS_KIND), &
+                                      MPI_DOUBLE_PRECISION, patch_type, ierr)
+         call MPI_Type_commit(patch_type, ierr)
+         call MPI_Put(buffer(jcol*nrow + 1_int64:(jcol + n)*nrow), int(n*nrow, int32), MPI_DOUBLE_PRECISION, &
+                      target_rank, disp, 1, patch_type, &
+                      this%m_win, ierr)
+         ! MPI keeps the type alive until the pending operation is done with it
+         call MPI_Type_free(patch_type, ierr)
+         jcol = jcol + n
+      end do
+   end subroutine win_put_dp_patch
+
+   subroutine win_accumulate_dp_patch(this, target_rank, target_disp, nrow, ncol, target_ld, buffer, op)
+      !! Accumulates an nrow by ncol patch into a matrix stored in the target's window
+      !!
+      !! `target_disp` is the 0-based displacement of the patch's first element
+      !! and `target_ld` the leading dimension of the matrix it is part of.
+      !! `buffer` holds the patch without gaps, column by column, and must not
+      !! be changed before the operation is completed, for example by `flush`.
+      !! The patch may hold more elements than an MPI count does.
+      class(win_t), intent(in) :: this
+      integer(int32), intent(in) :: target_rank
+      integer(MPI_ADDRESS_KIND), intent(in) :: target_disp
+      integer(int64), intent(in) :: nrow, ncol, target_ld
+      real(dp), intent(in) :: buffer(*)
+      integer, intent(in), optional :: op
+      integer :: op_used
+      integer :: patch_type
+      integer(MPI_ADDRESS_KIND) :: disp
+      integer(int64) :: nseg, seglen, iseg, first, last, batch, jcol, n
+      integer(int32) :: ierr
+
+      if (nrow <= 0_int64 .or. ncol <= 0_int64) return
+
+      if (present(op)) then
+         op_used = op
+      else
+         op_used = MPI_SUM
+      end if
+
+      if (nrow == target_ld .or. ncol == 1_int64 .or. nrow > max_chunk) then
+         ! Contiguous on both sides, as a whole or column by column
+         if (nrow == target_ld) then
+            nseg = 1_int64
+            seglen = nrow*ncol
+         else
+            nseg = ncol
+            seglen = nrow
+         end if
+         do iseg = 0_int64, nseg - 1_int64
+            first = 1_int64
+            do while (first <= seglen)
+               last = min(seglen, first + max_chunk - 1_int64)
+               n = last - first + 1_int64
+               disp = target_disp + int(iseg*target_ld + first - 1_int64, MPI_ADDRESS_KIND)
+               call MPI_Accumulate(buffer(iseg*nrow + first:iseg*nrow + last), int(n, int32), MPI_DOUBLE_PRECISION, &
+                                   target_rank, disp, int(n, int32), MPI_DOUBLE_PRECISION, &
+                                   op_used, this%m_win, ierr)
+               first = last + 1_int64
+            end do
+         end do
+         return
+      end if
+
+      ! As many columns at a time as keep the element count within max_chunk
+      batch = max_chunk/nrow
+      jcol = 0_int64
+      do while (jcol < ncol)
+         n = min(batch, ncol - jcol)
+         disp = target_disp + int(jcol*target_ld, MPI_ADDRESS_KIND)
+         call MPI_Type_create_hvector(int(n, int32), int(nrow, int32), &
+                                      int(target_ld*dp_bytes, MPI_ADDRESS_KIND), &
+                                      MPI_DOUBLE_PRECISION, patch_type, ierr)
+         call MPI_Type_commit(patch_type, ierr)
+         call MPI_Accumulate(buffer(jcol*nrow + 1_int64:(jcol + n)*nrow), int(n*nrow, int32), MPI_DOUBLE_PRECISION, &
+                             target_rank, disp, 1, patch_type, &
+                             op_used, this%m_win, ierr)
+         ! MPI keeps the type alive until the pending operation is done with it
+         call MPI_Type_free(patch_type, ierr)
+         jcol = jcol + n
+      end do
+   end subroutine win_accumulate_dp_patch
+
+   subroutine win_accumulate_dp_indexed(this, target_rank, target_disps, count, buffer, op)
+      !! Accumulates single elements into scattered places of the target's window
+      !!
+      !! Element `i` of `buffer` goes to the 0-based displacement
+      !! `target_disps(i)`. The displacements must be DISTINCT: MPI does not
+      !! define the result when one operation updates a location twice, so add
+      !! up duplicates first. `buffer` must not be changed before the operation
+      !! is completed, for example by `flush`.
+      class(win_t), intent(in) :: this
+      integer(int32), intent(in) :: target_rank
+      integer(MPI_ADDRESS_KIND), intent(in) :: target_disps(*)
+      integer(int32), intent(in) :: count
+      real(dp), intent(in) :: buffer(*)
+      integer, intent(in), optional :: op
+      integer :: op_used
+      integer :: index_type
+      integer(MPI_ADDRESS_KIND), allocatable :: byte_disps(:)
+      integer(int32) :: i, ierr
+
+      if (count <= 0) return
+
+      if (present(op)) then
+         op_used = op
+      else
+         op_used = MPI_SUM
+      end if
+
+      allocate (byte_disps(count))
+      do i = 1, count
+         byte_disps(i) = target_disps(i)*int(dp_bytes, MPI_ADDRESS_KIND)
+      end do
+
+      call MPI_Type_create_hindexed_block(count, 1, byte_disps, MPI_DOUBLE_PRECISION, index_type, ierr)
+      call MPI_Type_commit(index_type, ierr)
+      call MPI_Accumulate(buffer, count, MPI_DOUBLE_PRECISION, &
+                          target_rank, 0_MPI_ADDRESS_KIND, 1, index_type, &
+                          op_used, this%m_win, ierr)
+      call MPI_Type_free(index_type, ierr)
+   end subroutine win_accumulate_dp_indexed
+
    ! ========================================================================
    ! Window cleanup
    ! ========================================================================
@@ -2949,6 +3342,105 @@ contains
       call MPI_Allreduce(sendbuf, recvbuf, n, MPI_REAL, &
                          mpi_op, comm%get(), ierr)
    end subroutine allreduce_sp_array_to
+
+   subroutine allreduce_i64(comm, buffer, op)
+      !! In-place global reduction of an int64 scalar, a sum unless `op` says otherwise
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(inout) :: buffer
+      integer, intent(in), optional :: op
+      integer :: op_used
+      integer :: ierr
+
+      if (present(op)) then
+         op_used = op
+      else
+         op_used = MPI_SUM
+      end if
+
+      call MPI_Allreduce(MPI_IN_PLACE, buffer, 1, MPI_INTEGER8, &
+                         op_used, comm%get(), ierr)
+   end subroutine allreduce_i64
+
+   subroutine allreduce_i64_array(comm, buffer, count, op)
+      !! In-place global reduction of an int64 array, a sum unless `op` says otherwise
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(inout) :: buffer(:)
+      integer, intent(in), optional :: count
+      integer, intent(in), optional :: op
+      integer :: op_used
+      integer :: ierr, n
+
+      if (present(count)) then
+         n = count
+      else
+         n = size(buffer)
+      end if
+
+      if (present(op)) then
+         op_used = op
+      else
+         op_used = MPI_SUM
+      end if
+
+      call MPI_Allreduce(MPI_IN_PLACE, buffer, n, MPI_INTEGER8, &
+                         op_used, comm%get(), ierr)
+   end subroutine allreduce_i64_array
+
+   subroutine allreduce_dp_array_large(comm, buffer, count, op)
+      !! In-place global reduction of a double precision array with an int64 count
+      !!
+      !! `count` may exceed what an MPI count holds: the data is reduced in
+      !! pieces of at most `max_chunk` elements.
+      type(comm_t), intent(in) :: comm
+      real(dp), intent(inout) :: buffer(:)
+      integer(int64), intent(in) :: count
+      integer, intent(in), optional :: op
+      integer :: op_used
+      integer(int64) :: first, last
+      integer :: ierr
+
+      if (present(op)) then
+         op_used = op
+      else
+         op_used = MPI_SUM
+      end if
+
+      first = 1_int64
+      do while (first <= count)
+         last = min(count, first + max_chunk - 1_int64)
+         call MPI_Allreduce(MPI_IN_PLACE, buffer(first:last), int(last - first + 1_int64, int32), MPI_DOUBLE_PRECISION, &
+                            op_used, comm%get(), ierr)
+         first = last + 1_int64
+      end do
+   end subroutine allreduce_dp_array_large
+
+   subroutine allreduce_i64_array_large(comm, buffer, count, op)
+      !! In-place global reduction of an int64 array with an int64 count
+      !!
+      !! `count` may exceed what an MPI count holds: the data is reduced in
+      !! pieces of at most `max_chunk` elements.
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(inout) :: buffer(:)
+      integer(int64), intent(in) :: count
+      integer, intent(in), optional :: op
+      integer :: op_used
+      integer(int64) :: first, last
+      integer :: ierr
+
+      if (present(op)) then
+         op_used = op
+      else
+         op_used = MPI_SUM
+      end if
+
+      first = 1_int64
+      do while (first <= count)
+         last = min(count, first + max_chunk - 1_int64)
+         call MPI_Allreduce(MPI_IN_PLACE, buffer(first:last), int(last - first + 1_int64, int32), MPI_INTEGER8, &
+                            op_used, comm%get(), ierr)
+         first = last + 1_int64
+      end do
+   end subroutine allreduce_i64_array_large
 
 end module pic_mpi
 #endif
